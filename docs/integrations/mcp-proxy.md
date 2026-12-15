@@ -1,13 +1,13 @@
 # ADAP MCP proxy — requirements, architecture, and design
 
-**Status:** Draft for review (Milestone 1 deliverable for [issue #22](https://github.com/Hardalion/agent-delegated-authority/issues/22)).
-**Target package:** `packages/adap-mcp-proxy` (not implemented yet).
+**Status:** Design accepted. §13 records the maintainer decisions of 13 December 2026; Milestone 2 (skeleton and core path) is in progress in `packages/adap-mcp-proxy`.
+**Target package:** `packages/adap-mcp-proxy`.
 **Protocol basis:** [`spec/mcp-binding.md`](../../spec/mcp-binding.md), [`spec/execution.md`](../../spec/execution.md), [`spec/human-approval.md`](../../spec/human-approval.md).
 
 > This document is the "small design-first PR (a short doc under `docs/`)" requested on the issue.
-> It contains no implementation code. It proposes the API surface and the failure semantics so the
-> proxy can be reviewed before a package exists, rather than after a parallel authorization path has
-> already been written.
+> It defines the API surface and the failure semantics before a package exists, rather than after a
+> parallel authorization path has already been written. Implementation follows in
+> `packages/adap-mcp-proxy`.
 
 ---
 
@@ -31,14 +31,15 @@ stdio. No network listener, no new authentication surface.
 
 ## 2. Baseline
 
-Verified against `main` at `0410cf4` before this design was written. This pull request adds
-documentation only; it changes no existing behaviour.
+Verified against `main` at `aea7857` before Milestone 2 started. Package names changed in `cea0c1a`
+("Publish the authority path as adap-core"): the authority package is **`adap-core`** (directory
+`packages/aap`), not `adap`.
 
 | Check | Result |
 | --- | --- |
 | Runtime | Node 24.15.0 (repository requires >= 22) |
-| Package manager | pnpm 12.23.0, `lockfileVersion: '9.0'` |
-| Build (all packages) | `pnpm build` exit 0 — `adap-policy`, `adap-receipt`, `adap`, `adap-store-postgres`, `adap-gateway` |
+| Package manager | pnpm 12.23.0 locally; CI uses pnpm 10, `lockfileVersion: '9.0'` |
+| Build (all packages) | `pnpm build` exit 0 — `adap-policy`, `adap-receipt`, `adap-core`, `adap-store-postgres`, `adap-gateway` |
 | Tests | `pnpm test` exit 0 |
 | MCP SDK | `@modelcontextprotocol/sdk` 1.32.2 |
 
@@ -85,8 +86,8 @@ in `packages/aap/src/mcp-tool.ts`, plus `closed: true` parameter enforcement and
 | ID | Requirement |
 | --- | --- |
 | FR-1 | The proxy exposes an MCP server surface (`initialize`, `tools/list`, `tools/call`) over stdio and proxies to exactly one configured upstream. |
-| FR-2 | `tools/list` returns the upstream tool definitions **unmodified** (name, description, `inputSchema`, and optional `title`/`icons`/`outputSchema`/`annotations`). |
-| FR-3 | Every advertised tool MUST resolve to an operator-configured mapping entry. A tool with no entry is advertised as **unavailable** and any call for it is refused before the authority path. |
+| FR-2 | `tools/list` returns only the tools the operator mapped, with the upstream tool definitions **unmodified** (name, description, `inputSchema`, and optional `title`/`icons`/`outputSchema`/`annotations`). An unmapped upstream tool is not advertised. |
+| FR-3 | Every advertised tool MUST resolve to an operator-configured mapping entry. A tool with no entry is not advertised and any call for it is refused before the authority path. |
 | FR-4 | On `tools/call` the proxy re-derives `action`/`target` with `adapBindingForMcpCall(server_id, tool_name)` — never from the request. |
 | FR-5 | The proxy verifies the presented signed intent and chain by calling `executeAuthorized` with a policy from the operator registry, a shared nonce ledger and a pending store. |
 | FR-6 | Before authorization, the proxy MUST check that the signed intent's `parameters` are canonically equal to the model's `tools/call` `arguments`. A mismatch is refused. |
@@ -109,7 +110,7 @@ in `packages/aap/src/mcp-tool.ts`, plus `closed: true` parameter enforcement and
 | SI-4 | **Fail closed.** Any error in parsing, mapping, intent/argument equality, signature, chain, audience, root authority, revocation, nonce, policy resolution, approval or receipt emission results in **no upstream call**. |
 | SI-5 | **Single use.** One `(actor, nonce)` executes at most once, enforced by the same ledger the authority path uses. |
 | SI-6 | **Determinism.** The same input state produces the same decision; the proxy adds no timestamps, randomness or retries to the decision path. |
-| SI-7 | **No parallel authority path.** Policy evaluation, nonce handling, outcome classification and receipt sealing remain in `adap` / `adap-gateway`. The proxy owns routing and transport only. |
+| SI-7 | **No parallel authority path.** Policy evaluation, nonce handling, outcome classification and receipt sealing remain in `adap-core` / `adap-gateway`. The proxy owns routing and transport only. |
 
 ### 4.3 Non-functional
 
@@ -230,13 +231,14 @@ intent evaluation and therefore no receipt. The proxy must not emit an `ALLOW` r
 it declined to run, nor a `BLOCK` receipt for an intent whose hash it never evaluated. These are
 returned as an MCP tool error with `_meta.adap.refused = true` and a stable reason code, and recorded
 in the proxy's security event log. `BLOCK` and `PENDING` always come *from* the path, so they always
-carry a receipt.
+carry a receipt. A `REFUSE` has no receipt and no signed "refused before evaluation" object: the
+intent hash was never evaluated. An unsigned local log line is operational only.
 
 ### 5.4 Failure → receipt mapping (matches `spec/execution.md`)
 
 | Situation | upstream called | decision | executed | outcome | failureMode |
 | --- | --- | --- | --- | --- | --- |
-| Mapping miss, args mismatch, malformed target | no | REFUSE | – | – | – |
+| Mapping miss, args mismatch, malformed target, closed grant missing | no | REFUSE | – | – | – |
 | Bad signature / chain / audience / root / revoked | no | `BLOCK` | false | `not_dispatched` | `RULE_VIOLATION` |
 | Tool-definition drift | no | `BLOCK` (`tool_definition`) | false | `not_dispatched` | `RULE_VIOLATION` |
 | Policy `BLOCK` | no | `BLOCK` | false | `not_dispatched` | `RULE_VIOLATION` |
@@ -270,15 +272,25 @@ message; the model never writes it, because the host builds the request.
 }
 ```
 
+Decisions (§13): the three keys carry **signed JSON objects** exactly as the host signed them; they
+are not wrapped in one base64url blob. `adap/approval` is absent on the first call, so it stays its
+own key. The model arguments never carry these keys: the host signs *after* the model proposes
+`arguments`, and the proxy never signs and never calls a signing service. On the return path, the
+single `_meta.adap` object is a report about the decision, not authority input.
+
 Proxy checks, in this order, all **before** the authority path:
 
 1. `intent.action === server_id.tool_name` and `intent.target === mcp/<server_id>/<tool_name>`.
 2. `intent.actor === mapping.expected_actor` (pinned per route; prevents an intent from one agent
-   being replayed through another route).
+   being replayed through another route). `expected_actor` is a single-agent limit for this stdio
+   proxy; the authority path still checks the signed actor.
 3. Canonical equality of `intent.parameters` and `arguments` (RFC 8785 encoding of both, compared as
    bytes). Extra or missing keys both fail; `1` vs `1.0` is decided by the encoder, not by the proxy.
 4. `intent.delegation_chain.length === chain.length` (the authority path re-checks, but we reject
    early with a clear reason).
+5. If the mapping sets `closed: true`, the terminal grant (the last delegation in the chain) must
+   itself set `constraints.closed === true`; otherwise the call is refused. Grants that omit the
+   field stay open, and the proxy keeps no second parameter allowlist.
 
 Rejections here are `REFUSE`. If all four hold, the proxy calls:
 
@@ -331,8 +343,9 @@ Operator-owned, read-only, validated with `zod.strict()` at boot. Path via `ADAP
 
 Rules:
 
-- **No wildcards.** Every tool is named. An unlisted tool is not callable, even if the upstream
-  advertises it (FR-3).
+- **No wildcards.** Every tool is named. `tools/list` advertises only mapped tools, and their
+  definitions are unmodified; an unlisted upstream tool is not advertised and not callable (FR-2,
+  FR-3).
 - **Duplicates are fatal.** Duplicate `server_id`, duplicate tool within a server, or a policy URI
   missing from the registry prevents startup.
 - **`server_id` is operator data, never model data.** It is what prevents `mcp/<server>/<tool>`
@@ -340,10 +353,13 @@ Rules:
 - **`policy_uri` selection is operator data.** The model cannot select a policy; the proxy takes it
   from this mapping only. Contrast with the HTTP gateway, which reads an optional header that must
   *agree* with a fixed binding.
-- **`closed: true` is enforced by the authority path, not the proxy.** `constraints.closed === true`
-  makes `validate.ts` reject any parameter key not declared by the grant's constraints, so the proxy
-  must not maintain a second parameter allowlist. The flag here is documentation plus a
-  boot-time consistency check on the grant when one is presented.
+- **`closed: true` may refuse a presented grant, and adds no second allowlist.** The protocol
+  default is unchanged: grants that omit the field stay open. When the mapping sets `closed: true`,
+  a presented grant whose terminal delegation does not itself set `constraints.closed === true` is
+  refused before the authority path. Parameter enforcement stays with the authority path
+  (`validate.ts`); the proxy never keeps its own parameter allowlist.
+- **`expected_actor` is a single-agent limit** for this stdio proxy. The authority path still
+  checks the signed actor against the delegation chain.
 - **Transport credentials:** `env_from` names are resolved from the proxy's own environment and
   injected into the upstream child. Neither the value nor the child's full URL is ever written to a
   receipt, result, event or log.
@@ -382,8 +398,9 @@ Decisions:
 - **The model cannot resume.** Resume requires (a) the operator's signature over the intent hash and
   (b) the same reserved nonce. A "retry" or `"approved": true` argument does nothing.
 - **Approval is never exposed as a tool.** In M1 the approval plane is external to the proxy. The
-  proxy only consumes a signed approval that arrives in `_meta`; it never advertises an approval
-  operation in `tools/list`, so the model cannot call one.
+  proxy only consumes a signed approval that arrives in `_meta` on the same `tools/call`; it never
+  advertises an approval operation in `tools/list`, and it has no resume listener, so the model
+  cannot call one.
 - **Expiry:** the pending record expires with the intent (`expires_at`); an expired pending record
   cannot be approved. This is existing path behaviour, not new proxy logic.
 - **An approval on a first call:** an approval presented without a matching pending record is
@@ -400,6 +417,9 @@ Decisions:
 | `REQUIRE_HUMAN` | `isError: true`; text "human approval required"; `_meta.adap.pending = true` + `approvalRef` |
 | `BLOCK` | `isError: true`; text with rule id + reason; `_meta.adap = { decision:"BLOCK", …, receiptId }` |
 | `REFUSE` | `isError: true`; text with reason code; `_meta.adap = { refused:true, reason }`; **no receipt** |
+
+`_meta.adap` is a report about the decision. It is not authority input, and the proxy never reads it
+back.
 
 Receipt delivery: M1 returns the receipt **inline** in `_meta` (it is already signed and
 self-contained) and appends it to an optional append-only JSONL sink using the existing
@@ -512,13 +532,13 @@ invoked" are assertions rather than inferences.
 | Schemas | `zod` v4 | already a dependency of `adap-gateway`; used for the mapping file |
 | Tests | `vitest` 4 | repo standard, per-package `vitest.config.ts` |
 | Monorepo | pnpm workspace + `workspace:*` | existing convention |
-| Authority | `adap` (`runAuthorityPath`) + `adap-gateway` (`executeAuthorized`) | the issue's stated stable boundary |
+| Authority | `adap-core` (`runAuthorityPath`) + `adap-gateway` (`executeAuthorized`) | the issue's stated stable boundary |
 | Store | `adap-store-postgres` (optional at dev, required for multi-process) | existing single-use guarantee |
 | HTTP | none in M1 | stdio-only decision |
 
-Planned package wiring: `packages/adap-mcp-proxy/package.json` with
-`dependencies: { adap, adap-gateway, adap-policy, adap-receipt, @modelcontextprotocol/sdk, zod }`,
-and `packages/adap-mcp-proxy` added to the root `build` / `test` / `typecheck` filters.
+Package wiring: `packages/adap-mcp-proxy/package.json` with
+`dependencies: { adap-core, adap-gateway, adap-policy, zod, @modelcontextprotocol/sdk }`, and
+`packages/adap-mcp-proxy` added to the root `build` / `test` / `typecheck` filters.
 
 ### Module layout
 
@@ -541,26 +561,38 @@ packages/adap-mcp-proxy/
 
 ---
 
-## 13. Open questions
+## 13. Decisions (13 December 2026)
 
-1. **`_meta` key namespace.** I propose `adap/intent`, `adap/delegation`, `adap/approval`. If you
-   prefer a single base64url `adap/context` blob (less parsing surface, larger string), say so before
-   implementation — it changes the public contract.
-2. **Where the intent is signed.** This design assumes the host signs *after* the model proposes
-   arguments, so the host is in the loop for every consequential call. If you expect the proxy to
-   request a signature from a signing service instead, that is a different (and larger) contract.
-3. **Tool-definition pinning across `tools/list_changed`.** M1 re-hashes before dispatch and refuses
-   a tool that disappeared from the pinned snapshot. Should a changed definition instead invalidate
-   the route until an operator re-issues grants, or is per-call `BLOCK (tool_definition)` enough?
-4. **`REFUSE` without a receipt.** I deliberately do not emit a receipt for calls that never reached
-   the authority path. Is a local, unsigned denial record enough for your evidence model, or do you
-   want a signed "refused before evaluation" object?
-5. **Upstream result binding** (still an open question in `spec/mcp-binding.md`): I am not hashing
-   tool results in M1. If you want `execution.resultHash` as an extension, it is a small addition,
-   but it makes receipts depend on upstream payload size.
-6. **Approval plane.** M1 consumes a signed approval supplied by the host and ships no approval UI or
-   listener. Confirm that is acceptable for a first PR, or say whether the proxy should own a
-   separate authenticated resume endpoint.
+The maintainer answered the six open questions. These decisions are implemented by M1 and M2.
+
+1. **`_meta` key namespace.** Three keys: `adap/intent`, `adap/delegation`, `adap/approval`.
+   Approval is absent on the first call, so it stays its own key. Each carries a signed JSON object
+   as produced by the host; do not wrap them in one base64url blob. The model arguments never carry
+   these keys. The return path keeps the single `_meta.adap` summary; it is a report, not authority
+   input.
+2. **Where the intent is signed.** The host signs after the model proposes `arguments`. The proxy
+   checks that `arguments` and `intent.parameters` are the same canonical JSON, then calls
+   `executeAuthorized`. The proxy does not sign and does not call a signing service.
+3. **Tool-definition pinning across `tools/list_changed`.** A changed or missing tool definition is
+   a per-call `BLOCK (tool_definition)` and the upstream is not called. A later call whose grant
+   pins the new hash proceeds; the route is not left in a dead state that ignores a new grant.
+4. **`REFUSE` without a receipt.** A call that never reaches the authority path is `REFUSE` and has
+   no receipt: there is no evaluated intent hash to bind. An unsigned local log line is operational.
+   Do not add a signed "refused before evaluation" object.
+5. **Upstream result binding.** M1 does not add `execution.resultHash`. The receipt records the
+   decision and whether the runtime reported execution.
+6. **Approval plane.** M1 consumes a signed approval from the host on the same `tools/call`. No
+   approval tool in `tools/list` and no resume listener.
+
+Two mapping constraints also accompany these decisions:
+
+- `tools/list` returns only tools the operator mapped, with the upstream definitions otherwise
+  unmodified. An unmapped upstream tool is not advertised.
+- The mapping flag `closed: true` may refuse a presented grant that does not itself set
+  `closed: true`. It must not keep a second parameter allowlist, and it does not change the
+  protocol default: grants that omit the field stay open.
+- `expected_actor` is a single-agent limit for this stdio proxy. The authority path still checks
+  the signed actor.
 
 **Resolved for M1:** the entry transport is **stdio only**. The host launches the proxy as a child
 process, so there is no new network authentication surface. A loopback Streamable HTTP listener is a
@@ -573,20 +605,19 @@ later milestone for hosts that cannot launch a child process.
 | Milestone | Content | Output |
 | --- | --- | --- |
 | **M1 — this document** | Requirements, mapping format, handoff contract, failure semantics, test matrix | `docs/integrations/mcp-proxy.md` (design-first PR, no code) |
-| **M2 — skeleton + core path** | `packages/adap-mcp-proxy`: config, mapping, pin, context guard, broker, stdio server; T1, T2, T6–T8, T13, T14 | PR with tests, `pnpm test` green |
+| **M2 — skeleton + core path** | `packages/adap-mcp-proxy`: config, mapping, pin, context guard, broker, stdio server; T1, T2, T6–T8, T13, T14, plus T3–T5 and T9–T12/T15/T16 where the core path already covers them | PR with tests, `pnpm test` green |
 | **M3 — approval lifecycle** | pending result, `approvalRef`, resume with signed approval; T3–T5 | PR |
 | **M4 — outcomes + evidence** | timeout → `unknown`, receipt/`_meta` propagation, T9, T11, T12, T15, T16 | PR |
 | **M5 — adoption** | runnable end-to-end example + README + mapping reference | docs PR |
 
-### What this PR is
+### What this branch is
 
-This branch lands the design only: this document and one index entry in
-[`docs/README.md`](../README.md). The `packages/adap-mcp-proxy` skeleton follows in a separate pull
-request after the design is accepted, which is the sequencing the issue asked for and keeps
-"coordinate on the API before implementing a parallel authorization path" true.
+PR #70 lands the design: this document and one index entry in [`docs/README.md`](../README.md),
+now recording the §13 decisions and the `adap-core` package name. The `packages/adap-mcp-proxy`
+skeleton follows in a separate pull request, which keeps "coordinate on the API before implementing
+a parallel authorization path" true.
 
 ### What would help most in review
 
-- Confirm the `_meta` contract in §6, since it is the only new public interface.
-- Confirm that refusing before the authority path (§5.3) is acceptable for the evidence model.
+- Review the Milestone 2 skeleton in `packages/adap-mcp-proxy` against §13.
 - Confirm the mapping format in §7 is the shape you want operators to maintain.
